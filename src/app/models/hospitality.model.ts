@@ -23,12 +23,19 @@ export interface OrderItem {
   instructions?: string;
 }
 
+export interface KotBatch {
+  id: string;
+  status: OrderStatus;
+  items: OrderItem[];
+}
+
 export interface Order {
   id: string;
   orderNumber: string;
   type: OrderType;
   status: OrderStatus;
   items: OrderItem[];
+  batches?: KotBatch[];
   outletId: string;
   outletName: string;
   tableNumber?: string;
@@ -57,6 +64,10 @@ export type MenuCategory =
   | 'beverages'
   | 'desserts';
 
+export const KITCHEN_STATIONS = ['Tandoor', 'Wok', 'Curry', 'Cold', 'Bar'] as const;
+export type KitchenStation = (typeof KITCHEN_STATIONS)[number];
+export const DEFAULT_KITCHEN_STATION: KitchenStation = 'Curry';
+
 export interface MenuModifierOption {
   name: string;
   price: number;
@@ -76,6 +87,7 @@ export interface MenuItem {
   id: string;
   name: string;
   category: MenuCategory;
+  station: KitchenStation;
   price: number;
   costPrice: number;
   description: string;
@@ -95,7 +107,7 @@ export interface TableItem {
   id: string;
   tableNumber: string;
   capacity: number;
-  zone: 'Ground Floor' | 'Rooftop Terrace' | 'Family Lounge' | 'Courtyard';
+  zone: string;
   status: TableStatus;
   currentOrderId?: string;
   currentAmount?: number;
@@ -198,13 +210,39 @@ export interface Reservation {
 
 export type HotelReservation = Reservation;
 
+export const CAPABILITY_IDS = ['dine-in', 'counter', 'takeaway-delivery', 'bar', 'rooms', 'cloud'] as const;
+export type CapabilityId = (typeof CAPABILITY_IDS)[number];
+
+export const SETUP_STEP_IDS = ['business', 'outlet', 'floor', 'tax', 'menu', 'printers', 'staff', 'review'] as const;
+export type SetupStepId = (typeof SETUP_STEP_IDS)[number];
+export type SetupStepStatus = 'open' | 'done';
+
+/** One row per step. Maps to setup_progress (tenant_id, step_id, status). */
+export type SetupProgress = Record<SetupStepId, SetupStepStatus>;
+
+export type FssaiStatus = 'provided' | 'pending';
+/** paise keeps the current bill maths. rupee is the later whole-rupee option. */
+export type BillRounding = 'paise' | 'rupee';
+
+/** One row per outlet. Maps to outlets (address, phone, opens, closes, timezone). */
 export interface Outlet {
   id: string;
   name: string;
   location: string;
+  address: string;
   phone: string;
+  opens: string;
+  closes: string;
+  timezone: string;
   tablesCount: number;
   staffCount: number;
+}
+
+/** One row per printer. Maps to printers (name, address). */
+export interface Printer {
+  id: string;
+  name: string;
+  address: string;
 }
 
 export interface Tenant {
@@ -252,6 +290,7 @@ export interface StaffUser {
   name: string;
   role: UserRole;
   title: string;
+  /** The only place a PIN is stored. Hash this server-side when a backend exists. */
   pin: string;
   avatarText: string;
   outletId: string;
@@ -259,5 +298,7 @@ export interface StaffUser {
   description: string;
   allowedRoutes: string[];
   permissions: StaffPermissions;
+  active: boolean;
+  pinChangeRequired: boolean;
 }
 

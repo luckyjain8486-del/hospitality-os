@@ -1,6 +1,26 @@
-import { Injectable, signal, computed } from '@angular/core';
+import { Injectable, inject, signal } from '@angular/core';
 import { FeatureEntitlement } from '../models/hospitality.model';
 import { INITIAL_ENTITLEMENTS } from './hospitality-data';
+import { HospitalityService } from './hospitality.service';
+import { RoleService } from './role.service';
+import { ToastService } from './toast.service';
+export type PlanName = 'Starter' | 'Growth' | 'Enterprise';
+
+/** Caps for a plan. null means the plan does not cap that column. */
+export interface PlanLimits {
+  outlets: number | null;
+  staffSeats: number | null;
+  monthlyOrders: number | null;
+}
+
+export const PLAN_LIMITS: Record<PlanName, PlanLimits> = {
+  Starter: { outlets: 1, staffSeats: 5, monthlyOrders: 1000 },
+  Growth: { outlets: 5, staffSeats: 20, monthlyOrders: 5000 },
+  Enterprise: { outlets: null, staffSeats: null, monthlyOrders: null },
+};
+
+export type ModuleId = 'tables' | 'rooms' | 'takeaway-delivery' | 'counter' | 'bar';
+export type ModuleAccess = 'enabled' | 'hidden' | 'locked' | 'role';
 
 @Injectable({
   providedIn: 'root',
@@ -10,13 +30,74 @@ export class EntitlementsService {
   private readonly PLAN_STORAGE_KEY = 'hospitalityos_current_plan_v1';
 
   // Current tenant subscription plan
-  readonly currentPlan = signal<'Starter' | 'Growth' | 'Enterprise'>('Growth');
+  readonly currentPlan = signal<PlanName>('Growth');
 
   // List of all platform features with their plan matrix
   readonly entitlements = signal<FeatureEntitlement[]>(this.loadEntitlements());
 
+  private role = inject(RoleService);
+  private hospitality = inject(HospitalityService);
+  private toast = inject(ToastService);
+
   constructor() {
     this.loadSavedPlan();
+    this.hospitality.registerDemoReset(() => this.currentPlan.set('Growth'));
+    this.hospitality.registerOutletCap(() => this.limitsFor().outlets);
+    this.hospitality.registerSeatCap(() => this.limitsFor().staffSeats);
+    this.hospitality.registerModuleGate((moduleId) => this.moduleAccess(moduleId));
+  }
+
+  /**
+   * Role first, then the house profile, then the plan.
+   * Profile off is hidden. Profile on and plan off is locked. Both on, and the role allows it, is enabled.
+   */
+  moduleAccess(moduleId: ModuleId): ModuleAccess {
+    if (!this.roleAllows(moduleId)) return 'role';
+    if (!this.profileHas(moduleId)) return 'hidden';
+    if (!this.planHas(moduleId)) return 'locked';
+    return 'enabled';
+  }
+
+  isModuleEnabled(moduleId: ModuleId): boolean {
+    return this.moduleAccess(moduleId) === 'enabled';
+  }
+
+  private roleAllows(moduleId: ModuleId): boolean {
+    if (this.role.isManager()) return true;
+    if (moduleId === 'rooms') return this.role.hasPermission('canAccessHotelPms');
+    if (moduleId === 'tables') return this.role.canAccessRoute('/tables');
+    return this.role.canAccessRoute('/pos');
+  }
+
+  private profileHas(moduleId: ModuleId): boolean {
+    const capabilities = this.hospitality.houseProfile().capabilities;
+    if (moduleId === 'tables') return capabilities.includes('dine-in');
+    if (moduleId === 'rooms') return capabilities.includes('rooms');
+    if (moduleId === 'takeaway-delivery') return capabilities.includes('takeaway-delivery');
+    if (moduleId === 'counter') return capabilities.includes('counter');
+    return capabilities.includes('bar');
+  }
+
+  private planHas(moduleId: ModuleId): boolean {
+    if (moduleId === 'tables') return this.isFeatureEnabled('feat-tables');
+    if (moduleId === 'rooms') return this.isFeatureEnabled('feat-pms-rooms');
+    return true;
+  }
+
+  limitsFor(plan: PlanName = this.currentPlan()): PlanLimits {
+    return PLAN_LIMITS[plan];
+  }
+
+  private canManagePlan(): boolean {
+    if (this.role.isManager()) return true;
+    this.toast.error('Not permitted', 'Only a manager can change the subscription.');
+    return false;
+  }
+
+  private canEditMatrix(): boolean {
+    if (this.role.isManager() && this.hospitality.isSuperAdmin()) return true;
+    this.toast.error('Not permitted', 'Open the platform desk before changing a feature.');
+    return false;
   }
 
   private loadEntitlements(): FeatureEntitlement[] {
@@ -42,7 +123,9 @@ export class EntitlementsService {
     }
   }
 
-  setPlan(plan: 'Starter' | 'Growth' | 'Enterprise') {
+  /** Changes the plan only. Stored outlets, rooms, tables, and staff stay as they are. */
+  setPlan(plan: PlanName) {
+    if (!this.canManagePlan()) return;
     this.currentPlan.set(plan);
     try {
       localStorage.setItem(this.PLAN_STORAGE_KEY, plan);
@@ -50,6 +133,7 @@ export class EntitlementsService {
   }
 
   toggleFeatureForPlan(featureId: string, plan: 'starter' | 'growth' | 'enterprise') {
+    if (!this.canEditMatrix()) return;
     this.entitlements.update((list) => {
       const updated = list.map((item) => {
         if (item.id === featureId) {
@@ -80,11 +164,13 @@ export class EntitlementsService {
   }
 
   resetEntitlements() {
+    if (!this.canEditMatrix()) return;
     this.entitlements.set(INITIAL_ENTITLEMENTS);
     this.currentPlan.set('Growth');
     try {
       localStorage.removeItem(this.STORAGE_KEY);
       localStorage.removeItem(this.PLAN_STORAGE_KEY);
     } catch (e) {}
+    this.toast.success('Entitlements Reset', 'Matrix restored to default.');
   }
 }

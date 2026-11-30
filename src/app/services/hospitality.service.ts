@@ -1,16 +1,27 @@
 import { Injectable, signal, computed } from '@angular/core';
+import { formatIn } from '../in-number';
 import {
   Customer,
   HotelReservation,
   InventoryItem,
   LoyaltyCoupon,
+  DEFAULT_KITCHEN_STATION,
   MenuItem,
+  KotBatch,
   Order,
   OrderItem,
   OrderStatus,
   OrderType,
   Outlet,
   PaymentMethod,
+  Printer,
+  BillRounding,
+  CapabilityId,
+  CAPABILITY_IDS,
+  FssaiStatus,
+  SETUP_STEP_IDS,
+  SetupProgress,
+  SetupStepId,
   Room,
   RoomStatus,
   HousekeepingStatus,
@@ -31,6 +42,52 @@ import {
   INITIAL_TENANTS,
 } from './hospitality-data';
 import { ToastService } from './toast.service';
+import { RoleService } from './role.service';
+
+/**
+ * One row per tenant. Field names match a future business_profile table:
+ * brand_name, legal_entity, gstin, gst_percent, service_charge_percent,
+ * capabilities, fssai_status, fssai_number, rounding, bill_prefix, wizard_completed.
+ * setupProgress is the child setup_progress table.
+ */
+export interface HouseProfile {
+  brandName: string;
+  legalEntity: string;
+  gstin: string;
+  gstPercent: number;
+  serviceChargePercent: number;
+  capabilities: CapabilityId[];
+  fssaiStatus: FssaiStatus;
+  fssaiNumber: string;
+  setupProgress: SetupProgress;
+  rounding: BillRounding;
+  billPrefix: string;
+  wizardCompleted: boolean;
+}
+
+export const DEMO_CAPABILITIES: CapabilityId[] = ['dine-in', 'takeaway-delivery', 'bar', 'rooms'];
+
+function openSetupProgress(): SetupProgress {
+  return SETUP_STEP_IDS.reduce((progress, step) => {
+    progress[step] = 'open';
+    return progress;
+  }, {} as SetupProgress);
+}
+
+const DEFAULT_HOUSE_PROFILE: HouseProfile = {
+  brandName: 'The Royal Amber Hospitality',
+  legalEntity: 'Amber Heritage Dining Pvt Ltd',
+  gstin: '08AAACH7489M1Z8',
+  gstPercent: 5,
+  serviceChargePercent: 5,
+  capabilities: [...DEMO_CAPABILITIES],
+  fssaiStatus: 'pending',
+  fssaiNumber: '',
+  setupProgress: openSetupProgress(),
+  rounding: 'paise',
+  billPrefix: 'HOS',
+  wizardCompleted: false,
+};
 
 export interface PosCartItem {
   id: string; // unique cart entry key
@@ -55,9 +112,14 @@ export class HospitalityService {
   readonly searchQuery = signal<string>('');
 
   // Core Collections
-  readonly outlets = signal<Outlet[]>(INITIAL_OUTLETS);
+  readonly outlets = signal<Outlet[]>(this.loadOutlets());
+  readonly printers = signal<Printer[]>(this.loadPrinters());
+  private readonly demoResetHooks: Array<() => void> = [];
+  private outletCap: () => number | null = () => 5;
+  private seatCap: () => number | null = () => 20;
+  private moduleGate: (moduleId: 'tables' | 'rooms') => 'enabled' | 'hidden' | 'locked' | 'role' = () => 'enabled';
   readonly orders = signal<Order[]>(this.loadFromStorage('orders', INITIAL_ORDERS));
-  readonly menuItems = signal<MenuItem[]>(this.loadFromStorage('menu', INITIAL_MENU_ITEMS));
+  readonly menuItems = signal<MenuItem[]>(this.withStations(this.loadFromStorage('menu', INITIAL_MENU_ITEMS)));
   readonly tables = signal<TableItem[]>(this.loadFromStorage('tables', INITIAL_TABLES));
   readonly inventory = signal<InventoryItem[]>(this.loadFromStorage('inventory', INITIAL_INVENTORY));
   readonly customers = signal<Customer[]>(this.loadFromStorage('customers', INITIAL_CUSTOMERS));
@@ -65,6 +127,7 @@ export class HospitalityService {
   readonly rooms = signal<Room[]>(this.loadFromStorage('rooms', INITIAL_ROOMS));
   readonly reservations = signal<HotelReservation[]>(this.loadFromStorage('reservations', INITIAL_HOTEL_RESERVATIONS));
   readonly tenants = signal<Tenant[]>(this.loadFromStorage('tenants', INITIAL_TENANTS));
+  readonly houseProfile = signal<HouseProfile>(this.loadHouseProfile());
 
   // POS State
   readonly cartItems = signal<PosCartItem[]>([]);
@@ -148,15 +211,14 @@ export class HospitalityService {
   });
 
   readonly cartTax = computed(() => {
-    // 5% GST for restaurant dining / takeaway
     const discounted = Math.max(0, this.cartSubtotal() - this.cartDiscount());
-    return Math.round(discounted * 0.05 * 100) / 100;
+    return Math.round(discounted * (this.houseProfile().gstPercent / 100) * 100) / 100;
   });
 
   readonly cartServiceCharge = computed(() => {
     if (!this.posApplyServiceCharge() || this.posOrderType() !== 'dine-in') return 0;
     const discounted = Math.max(0, this.cartSubtotal() - this.cartDiscount());
-    return Math.round(discounted * 0.05 * 100) / 100;
+    return Math.round(discounted * (this.houseProfile().serviceChargePercent / 100) * 100) / 100;
   });
 
   readonly cartTotal = computed(() => {
@@ -164,12 +226,101 @@ export class HospitalityService {
     const disc = this.cartDiscount();
     const tax = this.cartTax();
     const sc = this.cartServiceCharge();
-    return Math.round((sub - disc + tax + sc) * 100) / 100;
+    const raw = sub - disc + tax + sc;
+    if (this.houseProfile().rounding === 'rupee') return Math.round(raw);
+    return Math.round(raw * 100) / 100;
   });
 
-  constructor(private toast: ToastService) {}
+  constructor(
+    private toast: ToastService,
+    private role: RoleService
+  ) {
+    this.role.registerSeatCap(() => this.staffSeatCap());
+    this.role.registerWizardFlag(() => this.houseProfile().wizardCompleted);
+  }
 
   // Helper for localStorage
+  private withStations(items: MenuItem[]): MenuItem[] {
+    const seeded = new Map(INITIAL_MENU_ITEMS.map((item) => [item.id, item.station]));
+    return items.map((item) => ({ ...item, station: item.station || seeded.get(item.id) || DEFAULT_KITCHEN_STATION }));
+  }
+
+  private loadPrinters(): Printer[] {
+    try {
+      const data = localStorage.getItem(this.STORAGE_PREFIX + 'printers');
+      if (!data) return [];
+      const parsed = JSON.parse(data) as Printer[];
+      return parsed
+        .map((printer) => ({ id: printer.id, name: (printer.name || '').trim(), address: (printer.address || '').trim() }))
+        .filter((printer) => printer.id && printer.name && printer.address);
+    } catch (e) {
+      console.warn('Failed to parse printers from localStorage', e);
+      return [];
+    }
+  }
+
+  private loadOutlets(): Outlet[] {
+    try {
+      const data = localStorage.getItem(this.STORAGE_PREFIX + 'outlets');
+      if (data) return (JSON.parse(data) as Outlet[]).map((outlet) => this.normalizeOutlet(outlet));
+    } catch (e) {
+      console.warn('Failed to parse outlets from localStorage', e);
+    }
+    return INITIAL_OUTLETS.map((outlet) => this.normalizeOutlet(outlet));
+  }
+
+  private normalizeOutlet(outlet: Outlet): Outlet {
+    const location = (outlet.location || outlet.address || '').trim();
+    return {
+      id: outlet.id,
+      name: (outlet.name || '').trim(),
+      location,
+      address: (outlet.address || location).trim(),
+      phone: (outlet.phone || '').trim(),
+      opens: outlet.opens || '11:00',
+      closes: outlet.closes || '23:00',
+      timezone: outlet.timezone || 'Asia/Kolkata',
+      tablesCount: Number(outlet.tablesCount) || 0,
+      staffCount: Number(outlet.staffCount) || 0,
+    };
+  }
+
+  private loadHouseProfile(): HouseProfile {
+    return this.normalizeHouse(this.loadFromStorage<Partial<HouseProfile>>('house-profile', DEFAULT_HOUSE_PROFILE));
+  }
+
+  private normalizeHouse(raw: Partial<HouseProfile>): HouseProfile {
+    const capabilities = this.reconcileCapabilities(raw.capabilities ?? DEFAULT_HOUSE_PROFILE.capabilities);
+    const progress = openSetupProgress();
+    for (const step of SETUP_STEP_IDS) {
+      progress[step] = raw.setupProgress?.[step] === 'done' ? 'done' : 'open';
+    }
+    const rounding: BillRounding = raw.rounding === 'rupee' ? 'rupee' : 'paise';
+    const fssaiStatus: FssaiStatus = raw.fssaiStatus === 'provided' ? 'provided' : 'pending';
+    return {
+      brandName: (raw.brandName || DEFAULT_HOUSE_PROFILE.brandName).trim(),
+      legalEntity: (raw.legalEntity || DEFAULT_HOUSE_PROFILE.legalEntity).trim(),
+      gstin: (raw.gstin || DEFAULT_HOUSE_PROFILE.gstin).trim(),
+      gstPercent: Math.min(28, Math.max(0, Math.round(Number(raw.gstPercent ?? DEFAULT_HOUSE_PROFILE.gstPercent) || 0))),
+      serviceChargePercent: Math.min(20, Math.max(0, Math.round(Number(raw.serviceChargePercent ?? DEFAULT_HOUSE_PROFILE.serviceChargePercent) || 0))),
+      capabilities,
+      fssaiStatus,
+      fssaiNumber: (raw.fssaiNumber || '').trim(),
+      setupProgress: progress,
+      rounding,
+      billPrefix: (raw.billPrefix || DEFAULT_HOUSE_PROFILE.billPrefix).trim().toUpperCase() || 'HOS',
+      wizardCompleted: raw.wizardCompleted === true,
+    };
+  }
+
+  /** Cloud kitchen turns off the dining room and the counter. Delivery can stay. */
+  private reconcileCapabilities(ids: readonly string[]): CapabilityId[] {
+    const known = ids.filter((id): id is CapabilityId => (CAPABILITY_IDS as readonly string[]).includes(id));
+    const unique = [...new Set(known)];
+    if (!unique.includes('cloud')) return unique;
+    return unique.filter((id) => id !== 'dine-in' && id !== 'counter');
+  }
+
   private loadFromStorage<T>(key: string, fallback: T): T {
     try {
       const data = localStorage.getItem(this.STORAGE_PREFIX + key);
@@ -202,9 +353,179 @@ export class HospitalityService {
   }
 
   toggleSuperAdmin() {
+    if (!this.role.isManager()) {
+      this.toast.error('Not permitted', 'Only a manager can open the platform desk.');
+      return;
+    }
     this.isSuperAdmin.update((v) => !v);
     const mode = this.isSuperAdmin() ? 'Super Admin Portal' : 'HospitalityOS Restaurant Portal';
     this.toast.info('View Switched', `Now in ${mode}`);
+  }
+
+  setTenantStatus(tenantId: string, status: Tenant['status']) {
+    if (!this.role.isManager() || !this.isSuperAdmin()) {
+      this.toast.error('Not permitted', 'Open the platform desk before changing a tenant.');
+      return;
+    }
+    let name = '';
+    this.tenants.update((list) => {
+      const updated = list.map((tenant) => {
+        if (tenant.id !== tenantId) return tenant;
+        name = tenant.name;
+        return { ...tenant, status };
+      });
+      this.saveToStorage('tenants', updated);
+      return updated;
+    });
+    if (name) this.toast.info('Tenant Status Changed', `${name} is now ${status}`);
+  }
+
+  saveHouseProfile(next: Pick<HouseProfile, 'brandName' | 'legalEntity' | 'gstin' | 'gstPercent' | 'serviceChargePercent'> & Partial<HouseProfile>): boolean {
+    if (!this.role.isManager()) {
+      this.toast.error('Not permitted', 'Only a manager can save outlet settings.');
+      return false;
+    }
+    const current = this.houseProfile();
+    const saved = this.normalizeHouse({
+      ...current,
+      brandName: next.brandName.trim() || DEFAULT_HOUSE_PROFILE.brandName,
+      legalEntity: next.legalEntity.trim() || DEFAULT_HOUSE_PROFILE.legalEntity,
+      gstin: next.gstin.trim() || DEFAULT_HOUSE_PROFILE.gstin,
+      gstPercent: Math.min(28, Math.max(0, Math.round(Number(next.gstPercent) || 0))),
+      serviceChargePercent: Math.min(20, Math.max(0, Math.round(Number(next.serviceChargePercent) || 0))),
+      capabilities: next.capabilities ?? current.capabilities,
+      fssaiStatus: next.fssaiStatus ?? current.fssaiStatus,
+      fssaiNumber: next.fssaiNumber ?? current.fssaiNumber,
+      setupProgress: next.setupProgress ?? current.setupProgress,
+      rounding: next.rounding ?? current.rounding,
+      billPrefix: next.billPrefix ?? current.billPrefix,
+      wizardCompleted: next.wizardCompleted ?? current.wizardCompleted,
+    });
+    this.houseProfile.set(saved);
+    this.saveToStorage('house-profile', saved);
+    this.toast.success('Settings Saved', 'Business profile and tax parameters updated.');
+    return true;
+  }
+
+  /** Setup and Settings write this same house profile. */
+  saveBusinessProfile(patch: Partial<Pick<HouseProfile, 'capabilities' | 'fssaiStatus' | 'fssaiNumber' | 'setupProgress' | 'rounding' | 'billPrefix' | 'wizardCompleted' | 'brandName' | 'legalEntity' | 'gstin'>>): boolean {
+    if (!this.role.isManager()) {
+      this.toast.error('Not permitted', 'Only a manager can change setup.');
+      return false;
+    }
+    const current = this.houseProfile();
+    const saved = this.normalizeHouse({
+      ...current,
+      ...patch,
+      capabilities: patch.capabilities !== undefined ? this.reconcileCapabilities(patch.capabilities) : current.capabilities,
+      setupProgress: patch.setupProgress ? { ...current.setupProgress, ...patch.setupProgress } : current.setupProgress,
+      billPrefix: patch.billPrefix !== undefined ? patch.billPrefix.trim().toUpperCase() || current.billPrefix : current.billPrefix,
+      fssaiNumber: patch.fssaiNumber !== undefined ? patch.fssaiNumber.trim() : current.fssaiNumber,
+    });
+    this.houseProfile.set(saved);
+    this.saveToStorage('house-profile', saved);
+    return true;
+  }
+
+  /** Marks the wizard finished and forces a new manager PIN. The demo tenant does not call this. */
+  completeWizard(): boolean {
+    if (!this.role.isManager()) {
+      this.toast.error('Not permitted', 'Only a manager can finish setup.');
+      return false;
+    }
+    const saved = this.saveBusinessProfile({ wizardCompleted: true });
+    if (!saved) return false;
+    return this.role.requirePinChange();
+  }
+
+  markSetupStep(step: SetupStepId, status: 'open' | 'done' = 'done'): boolean {
+    return this.saveBusinessProfile({ setupProgress: { ...this.houseProfile().setupProgress, [step]: status } });
+  }
+
+  registerDemoReset(hook: () => void) {
+    this.demoResetHooks.push(hook);
+  }
+
+  registerOutletCap(reader: () => number | null) {
+    this.outletCap = reader;
+  }
+
+  registerSeatCap(reader: () => number | null) {
+    this.seatCap = reader;
+  }
+
+  staffSeatCap(): number | null {
+    return this.seatCap();
+  }
+
+  registerModuleGate(reader: (moduleId: 'tables' | 'rooms') => 'enabled' | 'hidden' | 'locked' | 'role') {
+    this.moduleGate = reader;
+  }
+
+  /** True when a write must stop. Hidden and locked modules keep their stored rows. */
+  private keepStored(moduleId: 'tables' | 'rooms'): boolean {
+    const access = this.moduleGate(moduleId);
+    if (access === 'enabled') return false;
+    if (access !== 'role') this.toast.error(access === 'locked' ? 'Locked' : 'Hidden', 'Stored records stay as they are.');
+    return true;
+  }
+
+  saveOutlet(draft: { id?: string; name: string; address: string; phone: string; opens: string; closes: string; timezone: string }): boolean {
+    if (!this.role.isManager()) {
+      this.toast.error('Not permitted', 'Only a manager can save an outlet.');
+      return false;
+    }
+    const name = draft.name.trim();
+    const address = draft.address.trim();
+    if (!name || !address) {
+      this.toast.error('Outlet needs a name and address', 'Add both before saving.');
+      return false;
+    }
+    const existing = draft.id ? this.outlets().find((outlet) => outlet.id === draft.id) : undefined;
+    if (!existing) {
+      const cap = this.outletCap();
+      if (cap !== null && this.outlets().length >= cap) {
+        this.toast.error('Outlet limit reached', `This plan allows ${cap} ${cap === 1 ? 'outlet' : 'outlets'}. Nothing already saved was removed.`);
+        return false;
+      }
+    }
+    const next = this.normalizeOutlet({
+      id: existing?.id || 'outlet-' + Date.now(),
+      name,
+      location: address,
+      address,
+      phone: draft.phone,
+      opens: draft.opens,
+      closes: draft.closes,
+      timezone: draft.timezone || 'Asia/Kolkata',
+      tablesCount: existing?.tablesCount ?? 0,
+      staffCount: existing?.staffCount ?? 0,
+    });
+    const updated = existing ? this.outlets().map((outlet) => (outlet.id === existing.id ? next : outlet)) : [...this.outlets(), next];
+    this.outlets.set(updated);
+    this.saveToStorage('outlets', updated);
+    this.toast.success('Outlet saved', `${next.name} is on the book.`);
+    return true;
+  }
+
+  savePrinter(draft: { id?: string; name: string; address: string }): boolean {
+    if (!this.role.isManager()) {
+      this.toast.error('Not permitted', 'Only a manager can save a printer.');
+      return false;
+    }
+    const name = draft.name.trim();
+    const address = draft.address.trim();
+    if (!name || !address) {
+      this.toast.error('Printer needs a name and address', 'Add both before saving.');
+      return false;
+    }
+    const existing = draft.id ? this.printers().find((printer) => printer.id === draft.id) : undefined;
+    const next: Printer = { id: existing?.id || 'printer-' + Date.now(), name, address };
+    const updated = existing ? this.printers().map((printer) => (printer.id === existing.id ? next : printer)) : [...this.printers(), next];
+    this.printers.set(updated);
+    this.saveToStorage('printers', updated);
+    this.toast.success('Printer saved', `${next.name} is on the book.`);
+    return true;
   }
 
   // --- ORDER MANAGEMENT ACTIONS ---
@@ -212,7 +533,11 @@ export class HospitalityService {
     this.orders.update((list) => {
       const updated = list.map((order) => {
         if (order.id === orderId) {
-          return { ...order, status: newStatus };
+          return {
+            ...order,
+            status: newStatus,
+            batches: this.kotBatches(order).map((batch) => ({ ...batch, status: newStatus })),
+          };
         }
         return order;
       });
@@ -220,6 +545,24 @@ export class HospitalityService {
       return updated;
     });
     this.toast.success('Order Status Updated', `Order #${orderId} moved to ${newStatus.toUpperCase()}`);
+  }
+
+  bumpKotBatch(orderId: string, batchId: string, nextStatus: OrderStatus) {
+    this.orders.update((list) => {
+      const updated = list.map((order) => {
+        if (order.id !== orderId) return order;
+        const batches = this.kotBatches(order).map((batch) => (batch.id === batchId ? { ...batch, status: nextStatus } : batch));
+        return { ...order, batches, status: this.leadStatus(batches), items: batches.flatMap((batch) => batch.items) };
+      });
+      this.saveToStorage('orders', updated);
+      return updated;
+    });
+    this.toast.success('Order Status Updated', `KOT moved to ${nextStatus.toUpperCase()}`);
+  }
+
+  kotBatches(order: Order): KotBatch[] {
+    if (order.batches?.length) return order.batches.map((batch) => ({ ...batch, items: [...batch.items] }));
+    return [{ id: `${order.id}-kot`, status: order.status, items: [...order.items] }];
   }
 
   cancelOrder(orderId: string, reason?: string) {
@@ -256,6 +599,7 @@ export class HospitalityService {
       total: orderData.total || 0,
       paymentMethod: orderData.paymentMethod || 'upi',
       paymentStatus: orderData.paymentStatus || 'paid',
+      batches: [{ id: 'kot-' + Date.now(), status: 'pending', items: orderData.items || [] }],
       createdAt: 'Just now',
       prepTimeMinutes: orderData.prepTimeMinutes || 20,
       elapsedMinutes: 0,
@@ -274,12 +618,16 @@ export class HospitalityService {
       this.updateTableStatus(newOrder.tableNumber, 'occupied', newOrder.id, newOrder.total);
     }
 
-    this.toast.success('New Order Created', `${newOrder.orderNumber} for ₹${newOrder.total} placed successfully!`);
+    this.toast.success('New Order Created', `${newOrder.orderNumber} for ₹${formatIn(newOrder.total, 0, 2)} placed successfully!`);
     return newOrder;
   }
 
   // --- POS CART ACTIONS ---
   addToCart(item: MenuItem, variantName?: string, modifiers: string[] = [], instructions?: string) {
+    if (!item.isAvailable) {
+      this.toast.error('86', `${item.name} is off the menu.`);
+      return;
+    }
     let unitPrice = item.price;
     if (variantName && item.variants) {
       const v = item.variants.find((vr) => vr.name === variantName);
@@ -358,7 +706,7 @@ export class HospitalityService {
       return false;
     }
     if (this.cartSubtotal() < found.minSpend) {
-      this.toast.warning('Minimum Spend Required', `Coupon requires min spend of ₹${found.minSpend}.`);
+      this.toast.warning('Minimum Spend Required', `Coupon requires min spend of ₹${formatIn(found.minSpend)}.`);
       return false;
     }
     this.posAppliedCoupon.set(found);
@@ -371,44 +719,229 @@ export class HospitalityService {
     this.toast.info('Coupon Removed', 'Coupon discount cleared.');
   }
 
-  checkoutPosOrder(): Order | null {
-    if (this.cartItems().length === 0) {
-      this.toast.error('Cart Empty', 'Please add items before placing order.');
+  openOrderForTable(tableNumber: string): Order | undefined {
+    return this.orders().find((order) => order.tableNumber === tableNumber && order.type === 'dine-in' && this.isOpenOrder(order));
+  }
+
+  sendKot(): Order | null {
+    return this.commitCart();
+  }
+
+  requestBill(tableNumber?: string): boolean {
+    if (!this.role.hasPermission('canTakeOrders')) {
+      this.toast.error('Not permitted', 'This role cannot request a bill.');
+      return false;
+    }
+    const table = tableNumber || this.posSelectedTable();
+    const open = this.openOrderForTable(table);
+    if (!open) {
+      this.toast.error('No open ticket', `${table} has no running order to bill.`);
+      return false;
+    }
+    this.updateTableStatus(table, 'billing', open.id, open.total);
+    this.toast.success('Bill requested', `${table} is with the cashier.`);
+    return true;
+  }
+
+  settleAndPrint(): Order | null {
+    if (!this.role.hasPermission('canSettleBills')) {
+      this.toast.error('Not permitted', 'Only a cashier or manager can settle a bill.');
       return null;
     }
+    const table = this.posOrderType() === 'dine-in' ? this.posSelectedTable() : undefined;
+    let order = table ? this.openOrderForTable(table) : undefined;
+    if (this.cartItems().length > 0) {
+      const sent = this.commitCart();
+      if (sent) order = sent;
+    }
+    if (table) order = this.openOrderForTable(table) ?? order;
+    if (!order) {
+      this.toast.error('Nothing to settle', 'Send a KOT or add dishes before settling.');
+      return null;
+    }
+    const method = this.posPaymentMethod();
+    let settled = order;
+    this.orders.update((list) => {
+      const updated = list.map((entry) => {
+        if (entry.id !== order.id) return entry;
+        settled = { ...entry, status: 'completed', paymentStatus: 'paid', paymentMethod: method };
+        return settled;
+      });
+      this.saveToStorage('orders', updated);
+      return updated;
+    });
+    if (settled.tableNumber) {
+      const stillOpen = this.orders().some((entry) => entry.tableNumber === settled.tableNumber && this.isOpenOrder(entry));
+      if (!stillOpen) this.updateTableStatus(settled.tableNumber, 'available');
+    }
+    this.clearCart();
+    this.toast.success('Bill settled', `${settled.orderNumber} collected via ${method.toUpperCase()}.`);
+    return settled;
+  }
 
-    const orderItems: OrderItem[] = this.cartItems().map((c) => ({
-      id: 'oi-' + Math.random().toString(36).substring(2, 7),
-      menuItemId: c.menuItem.id,
-      name: c.menuItem.name,
-      quantity: c.quantity,
-      price: c.unitPrice,
-      variant: c.selectedVariant,
-      modifiers: c.selectedModifiers,
-      instructions: c.specialInstructions,
-    }));
-
-    const order = this.createOrder({
+  private commitCart(): Order | null {
+    if (!this.role.hasPermission('canTakeOrders')) {
+      this.toast.error('Not permitted', 'This role cannot send a KOT.');
+      return null;
+    }
+    if (this.cartItems().length === 0) {
+      this.toast.error('Cart empty', 'Add dishes before sending the KOT.');
+      return null;
+    }
+    const table = this.posOrderType() === 'dine-in' ? this.posSelectedTable() : undefined;
+    const existing = table ? this.openOrderForTable(table) : undefined;
+    const lines = this.cartLines();
+    if (existing) {
+      const batches = this.kotBatches(existing);
+      const firing = batches.find((batch) => batch.status === 'pending' || batch.status === 'accepted' || batch.status === 'preparing');
+      if (firing) {
+        firing.items = [...firing.items, ...lines];
+      } else {
+        batches.push({ id: 'kot-' + Date.now(), status: 'pending', items: lines });
+      }
+      const next: Order = {
+        ...existing,
+        batches,
+        items: batches.flatMap((batch) => batch.items),
+        subtotal: this.money(existing.subtotal + this.cartSubtotal()),
+        tax: this.money(existing.tax + this.cartTax()),
+        discount: this.money(existing.discount + this.cartDiscount()),
+        serviceCharge: this.money(existing.serviceCharge + this.cartServiceCharge()),
+        total: this.money(existing.total + this.cartTotal()),
+        customerName: this.posCustomerName() || existing.customerName,
+        customerPhone: this.posCustomerPhone() || existing.customerPhone,
+        status: this.leadStatus(batches),
+      };
+      this.orders.update((list) => {
+        const updated = list.map((order) => (order.id === existing.id ? next : order));
+        this.saveToStorage('orders', updated);
+        return updated;
+      });
+      if (table) this.updateTableStatus(table, 'occupied', next.id, next.total);
+      this.clearCart();
+      this.toast.success('KOT sent', `${next.orderNumber} updated on ${table}.`);
+      return next;
+    }
+    const created = this.createOrder({
       type: this.posOrderType(),
-      tableNumber: this.posOrderType() === 'dine-in' ? this.posSelectedTable() : undefined,
+      tableNumber: table,
       customerName: this.posCustomerName() || 'Guest Customer',
       customerPhone: this.posCustomerPhone() || '+91 98290 12345',
-      items: orderItems,
+      items: lines,
       subtotal: this.cartSubtotal(),
       tax: this.cartTax(),
       discount: this.cartDiscount(),
       serviceCharge: this.cartServiceCharge(),
       total: this.cartTotal(),
       paymentMethod: this.posPaymentMethod(),
-      paymentStatus: 'paid',
+      paymentStatus: 'pending',
+      serverName: this.role.currentUser().name,
     });
-
     this.clearCart();
-    return order;
+    return created;
+  }
+
+  private cartLines(): OrderItem[] {
+    return this.cartItems().map((item) => ({
+      id: 'oi-' + Math.random().toString(36).substring(2, 7),
+      menuItemId: item.menuItem.id,
+      name: item.menuItem.name,
+      quantity: item.quantity,
+      price: item.unitPrice,
+      variant: item.selectedVariant,
+      modifiers: item.selectedModifiers,
+      instructions: item.specialInstructions,
+    }));
+  }
+
+  private leadStatus(batches: KotBatch[]): OrderStatus {
+    const rank: Record<OrderStatus, number> = {
+      pending: 0,
+      accepted: 1,
+      preparing: 2,
+      ready: 3,
+      served: 4,
+      completed: 5,
+      cancelled: 6,
+    };
+    return batches.reduce((lead, batch) => (rank[batch.status] < rank[lead] ? batch.status : lead), batches[0]?.status || 'pending');
+  }
+
+  private isOpenOrder(order: Order): boolean {
+    return order.paymentStatus !== 'paid' && order.status !== 'cancelled' && order.status !== 'completed';
+  }
+
+  private money(value: number): number {
+    return Math.round(value * 100) / 100;
   }
 
   // --- TABLE ACTIONS ---
+  createTables(sectionName: string, count: number, seats = 4): boolean {
+    if (!this.role.isManager()) {
+      this.toast.error('Not permitted', 'Only a manager can add tables.');
+      return false;
+    }
+    if (this.keepStored('tables')) return false;
+    const section = sectionName.trim();
+    const howMany = Math.floor(Number(count));
+    const capacity = Math.floor(Number(seats));
+    if (!section || section.length > 40) {
+      this.toast.error('Section needs a name', 'Use a short name for the section.');
+      return false;
+    }
+    if (!Number.isFinite(howMany) || howMany < 1 || howMany > 40) {
+      this.toast.error('Table count', 'Add between 1 and 40 tables.');
+      return false;
+    }
+    if (!Number.isFinite(capacity) || capacity < 1 || capacity > 20) {
+      this.toast.error('Seats', 'Each table needs between 1 and 20 seats.');
+      return false;
+    }
+    const prefix = this.sectionPrefix(section);
+    const used = new Set(this.tables().map((table) => table.tableNumber));
+    let next = 1;
+    const created: TableItem[] = [];
+    for (let index = 0; index < howMany; index += 1) {
+      while (used.has(`${prefix}-${String(next).padStart(2, '0')}`)) next += 1;
+      const tableNumber = `${prefix}-${String(next).padStart(2, '0')}`;
+      used.add(tableNumber);
+      next += 1;
+      created.push({
+        id: `tbl-${Date.now()}-${index}`,
+        tableNumber,
+        capacity,
+        zone: section,
+        status: 'available',
+      });
+    }
+    const updated = [...this.tables(), ...created];
+    this.tables.set(updated);
+    this.saveToStorage('tables', updated);
+    this.toast.success('Tables added', `${created.length} in ${section}.`);
+    return true;
+  }
+
+  private sectionPrefix(section: string): string {
+    const known: Record<string, string> = {
+      'ground floor': 'T',
+      'rooftop terrace': 'R',
+      'family lounge': 'F',
+      courtyard: 'C',
+    };
+    const mapped = known[section.toLowerCase()];
+    if (mapped) return mapped;
+    const letters = section
+      .split(/\s+/)
+      .map((word) => word[0] || '')
+      .join('')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .slice(0, 3);
+    return letters || 'T';
+  }
+
   updateTableStatus(tableNumberOrId: string, status: TableStatus, orderId?: string, amount?: number) {
+    if (this.moduleGate('tables') !== 'enabled') return;
     this.tables.update((list) => {
       const updated = list.map((t) => {
         if (t.id === tableNumberOrId || t.tableNumber === tableNumberOrId) {
@@ -429,6 +962,7 @@ export class HospitalityService {
   }
 
   transferTable(sourceTableNumber: string, targetTableNumber: string) {
+    if (this.keepStored('tables')) return;
     const source = this.tables().find((t) => t.tableNumber === sourceTableNumber);
     if (!source) return;
 
@@ -527,11 +1061,16 @@ export class HospitalityService {
       this.saveToStorage('inventory', updated);
       return updated;
     });
-    this.toast.success('Stock Adjusted', `Stock adjusted by ${adjustmentAmount > 0 ? '+' : ''}${adjustmentAmount} (${reason}).`);
+    this.toast.success('Stock Adjusted', `Stock adjusted by ${adjustmentAmount > 0 ? '+' : ''}${formatIn(adjustmentAmount, 0, 1)} (${reason}).`);
   }
 
   // --- HOTEL ACTIONS ---
-  updateRoomStatus(roomId: string, status: RoomStatus, housekeeping?: HousekeepingStatus) {
+  updateRoomStatus(roomId: string, status: RoomStatus, housekeeping?: HousekeepingStatus, quiet = false) {
+    if (!this.role.hasPermission('canAccessHotelPms')) {
+      this.toast.error('Not permitted', 'This role cannot change a room.');
+      return;
+    }
+    if (this.keepStored('rooms')) return;
     this.rooms.update((list) => {
       const updated = list.map((rm) => {
         if (rm.id === roomId || rm.roomNumber === roomId) {
@@ -539,6 +1078,7 @@ export class HospitalityService {
             ...rm,
             status,
             housekeeping: housekeeping || rm.housekeeping,
+            currentGuest: status === 'available' ? undefined : rm.currentGuest,
           };
         }
         return rm;
@@ -546,14 +1086,40 @@ export class HospitalityService {
       this.saveToStorage('rooms', updated);
       return updated;
     });
-    this.toast.success('Room Updated', `Room status updated successfully.`);
+    if (!quiet) this.toast.success('Room Updated', `Room status updated successfully.`);
   }
 
   checkInGuest(reservationId: string) {
+    if (!this.role.hasPermission('canAccessHotelPms')) {
+      this.toast.error('Not permitted', 'This role cannot check a guest in.');
+      return;
+    }
+    if (this.keepStored('rooms')) return;
     this.reservations.update((list) => {
       const updated = list.map((res) => {
         if (res.id === reservationId) {
-          this.updateRoomStatus(res.roomNumber, 'occupied', 'clean');
+          this.updateRoomStatus(res.roomNumber, 'occupied', 'clean', true);
+          this.rooms.update((rooms) => {
+            const next = rooms.map((room) =>
+              room.roomNumber === res.roomNumber
+                ? {
+                    ...room,
+                    status: 'occupied' as RoomStatus,
+                    housekeeping: 'clean' as HousekeepingStatus,
+                    currentGuest: {
+                      name: res.guestName,
+                      phone: res.guestPhone,
+                      checkIn: res.checkIn,
+                      checkOut: res.checkOut,
+                      folioAmount: room.currentGuest?.folioAmount ?? res.totalAmount,
+                      adults: room.currentGuest?.adults ?? 1,
+                    },
+                  }
+                : room
+            );
+            this.saveToStorage('rooms', next);
+            return next;
+          });
           return { ...res, status: 'checked-in' as const };
         }
         return res;
@@ -565,10 +1131,15 @@ export class HospitalityService {
   }
 
   checkOutGuest(reservationId: string) {
+    if (!this.role.hasPermission('canAccessHotelPms')) {
+      this.toast.error('Not permitted', 'This role cannot check a guest out.');
+      return;
+    }
+    if (this.keepStored('rooms')) return;
     this.reservations.update((list) => {
       const updated = list.map((res) => {
         if (res.id === reservationId) {
-          this.updateRoomStatus(res.roomNumber, 'available', 'dirty');
+          this.updateRoomStatus(res.roomNumber, 'available', 'dirty', true);
           return { ...res, status: 'checked-out' as const };
         }
         return res;
@@ -581,6 +1152,10 @@ export class HospitalityService {
 
   // --- CRM & COUPON ACTIONS ---
   addCustomer(customerData: Omit<Customer, 'id'>) {
+    if (!this.role.isManager()) {
+      this.toast.error('Not permitted', 'Only a manager can add a guest.');
+      return;
+    }
     const newCust: Customer = {
       ...customerData,
       id: 'cust-' + Date.now(),
@@ -593,7 +1168,26 @@ export class HospitalityService {
     this.toast.success('Customer Added', `${newCust.name} added to CRM.`);
   }
 
+  awardLoyaltyPoints(customerId: string, points: number) {
+    if (!this.role.isManager()) {
+      this.toast.error('Not permitted', 'Only a manager can award points.');
+      return;
+    }
+    const award = Math.max(0, Math.round(points));
+    if (!award) return;
+    this.customers.update((list) => {
+      const updated = list.map((customer) => (customer.id === customerId ? { ...customer, loyaltyPoints: customer.loyaltyPoints + award } : customer));
+      this.saveToStorage('customers', updated);
+      return updated;
+    });
+    this.toast.success('Points awarded', `${formatIn(award)} points added to the guest ledger.`);
+  }
+
   addCoupon(couponData: Omit<LoyaltyCoupon, 'id' | 'usageCount' | 'isActive'>) {
+    if (!this.role.isManager()) {
+      this.toast.error('Not permitted', 'Only a manager can publish a coupon.');
+      return;
+    }
     const newCoupon: LoyaltyCoupon = {
       ...couponData,
       id: 'c-' + Date.now(),
@@ -608,9 +1202,166 @@ export class HospitalityService {
     this.toast.success('Coupon Created', `Coupon code ${newCoupon.code} is now active.`);
   }
 
+  redeemCoupon(code: string): boolean {
+    if (!this.role.isManager()) {
+      this.toast.error('Not permitted', 'Only a manager can redeem a code from the desk.');
+      return false;
+    }
+    const match = code.trim().toUpperCase();
+    const found = this.coupons().find((coupon) => coupon.code.toUpperCase() === match && coupon.isActive);
+    if (!found) {
+      this.toast.error('Invalid Coupon', `Code "${code}" is invalid or expired.`);
+      return false;
+    }
+    this.coupons.update((list) => {
+      const updated = list.map((coupon) => (coupon.id === found.id ? { ...coupon, usageCount: coupon.usageCount + 1 } : coupon));
+      this.saveToStorage('coupons', updated);
+      return updated;
+    });
+    this.toast.success('Coupon redeemed', `${found.code} recorded. The register still applies the same code at settlement.`);
+    return true;
+  }
+
+  bookRoom(input: { guestName: string; guestPhone: string; guestEmail?: string; roomNumber: string; nights: number }): HotelReservation | null {
+    if (!this.role.hasPermission('canAccessHotelPms')) {
+      this.toast.error('Not permitted', 'This role cannot book a room.');
+      return null;
+    }
+    if (this.keepStored('rooms')) return null;
+    const room = this.rooms().find((entry) => entry.roomNumber === input.roomNumber && entry.status === 'available');
+    if (!room || !input.guestName.trim()) {
+      this.toast.error('Room unavailable', 'Choose an open room and a guest name.');
+      return null;
+    }
+    const nights = Math.max(1, Math.round(input.nights) || 1);
+    const checkIn = this.dayKey(new Date());
+    const depart = new Date();
+    depart.setDate(depart.getDate() + nights);
+    const reservation: HotelReservation = {
+      id: 'res-' + Date.now(),
+      bookingNumber: '#RES-' + Math.floor(4500 + Math.random() * 400),
+      guestName: input.guestName.trim(),
+      guestPhone: input.guestPhone.trim() || '+91 98290 00000',
+      guestEmail: input.guestEmail?.trim() || 'guest@stay.in',
+      roomNumber: room.roomNumber,
+      roomType: room.type,
+      checkIn,
+      checkOut: this.dayKey(depart),
+      status: 'confirmed',
+      totalAmount: room.pricePerNight * nights,
+      paymentStatus: 'pending',
+      nights,
+    };
+    this.reservations.update((list) => {
+      const updated = [reservation, ...list];
+      this.saveToStorage('reservations', updated);
+      return updated;
+    });
+    this.rooms.update((list) => {
+      const updated = list.map((entry) => (entry.id === room.id ? { ...entry, status: 'reserved' as RoomStatus } : entry));
+      this.saveToStorage('rooms', updated);
+      return updated;
+    });
+    this.toast.success('Room booked', `${reservation.bookingNumber} holds ${room.roomNumber} for ${nights} nights.`);
+    return reservation;
+  }
+
+  checkInWalkIn(guestName: string, guestPhone: string, roomNumber: string, nights: number): boolean {
+    if (!this.role.hasPermission('canAccessHotelPms')) {
+      this.toast.error('Not permitted', 'This role cannot check a guest in.');
+      return false;
+    }
+    if (this.keepStored('rooms')) return false;
+    const room = this.rooms().find((entry) => entry.roomNumber === roomNumber);
+    if (!room || (room.status !== 'available' && room.status !== 'reserved')) {
+      this.toast.error('Room unavailable', 'That room is not ready for a walk-in.');
+      return false;
+    }
+    const stay = Math.max(1, Math.round(nights) || 1);
+    const checkIn = this.dayKey(new Date());
+    const depart = new Date();
+    depart.setDate(depart.getDate() + stay);
+    const checkOut = this.dayKey(depart);
+    this.rooms.update((list) => {
+      const updated = list.map((entry) =>
+        entry.id === room.id
+          ? {
+              ...entry,
+              status: 'occupied' as RoomStatus,
+              housekeeping: 'clean' as HousekeepingStatus,
+              currentGuest: {
+                name: guestName.trim() || 'Walk-in guest',
+                phone: guestPhone.trim() || '+91 98290 00000',
+                checkIn,
+                checkOut,
+                folioAmount: room.pricePerNight * stay,
+                adults: 1,
+              },
+            }
+          : entry
+      );
+      this.saveToStorage('rooms', updated);
+      return updated;
+    });
+    const reservation: HotelReservation = {
+      id: 'res-' + Date.now(),
+      bookingNumber: '#RES-' + Math.floor(4500 + Math.random() * 400),
+      guestName: guestName.trim() || 'Walk-in guest',
+      guestPhone: guestPhone.trim() || '+91 98290 00000',
+      guestEmail: 'walkin@stay.in',
+      roomNumber: room.roomNumber,
+      roomType: room.type,
+      checkIn,
+      checkOut,
+      status: 'checked-in',
+      totalAmount: room.pricePerNight * stay,
+      paymentStatus: 'pending',
+      nights: stay,
+    };
+    this.reservations.update((list) => {
+      const updated = [reservation, ...list];
+      this.saveToStorage('reservations', updated);
+      return updated;
+    });
+    this.toast.success('Check-In Complete', `Guest ${reservation.guestName} checked into Room ${room.roomNumber}.`);
+    return true;
+  }
+
+  addFolioCharge(roomNumber: string, amount: number) {
+    if (!this.role.hasPermission('canAccessHotelPms')) {
+      this.toast.error('Not permitted', 'This role cannot post a folio charge.');
+      return;
+    }
+    if (this.keepStored('rooms')) return;
+    const charge = Math.max(0, Math.round(amount));
+    if (!charge) return;
+    let posted = false;
+    this.rooms.update((list) => {
+      const updated = list.map((room) => {
+        if (room.roomNumber !== roomNumber || !room.currentGuest) return room;
+        posted = true;
+        return { ...room, currentGuest: { ...room.currentGuest, folioAmount: room.currentGuest.folioAmount + charge } };
+      });
+      this.saveToStorage('rooms', updated);
+      return updated;
+    });
+    if (!posted) {
+      this.toast.error('No folio', 'Check the guest in before posting a charge.');
+      return;
+    }
+    this.toast.success('Folio updated', `₹${formatIn(charge)} posted to room ${roomNumber}.`);
+  }
+
+  private dayKey(date: Date): string {
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return `${date.getFullYear()}-${month}-${day}`;
+  }
+
   // --- RESET ALL DEMO DATA ---
   resetAllDemoData() {
     localStorage.clear();
+    this.role.restoreDemoStaff();
     this.orders.set(INITIAL_ORDERS);
     this.menuItems.set(INITIAL_MENU_ITEMS);
     this.tables.set(INITIAL_TABLES);
@@ -620,8 +1371,14 @@ export class HospitalityService {
     this.rooms.set(INITIAL_ROOMS);
     this.reservations.set(INITIAL_HOTEL_RESERVATIONS);
     this.tenants.set(INITIAL_TENANTS);
+    this.outlets.set(INITIAL_OUTLETS.map((outlet) => this.normalizeOutlet(outlet)));
+    this.printers.set([]);
+    const freshHouse = this.normalizeHouse({ ...DEFAULT_HOUSE_PROFILE, capabilities: [...DEMO_CAPABILITIES], setupProgress: openSetupProgress() });
+    this.houseProfile.set(freshHouse);
+    this.saveToStorage('house-profile', freshHouse);
     this.selectedOutletId.set('all');
     this.clearCart();
+    this.demoResetHooks.forEach((hook) => hook());
     this.toast.success('Demo Data Reset', 'All database tables restored to pristine demonstration state.');
   }
 }
