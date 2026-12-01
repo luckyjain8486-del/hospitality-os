@@ -29,7 +29,7 @@ const PERMISSION_LABELS: { key: keyof StaffPermissions; label: string }[] = [
   imports: [CommonModule, FormsModule, RouterLink, IconComponent, RoleGuardGateComponent],
   styles: [`
     :host { display: block; min-width: 0; max-width: 100%; }
-    .book-page { min-width: 0; max-width: 720px; }
+    .book-page { min-width: 0; max-width: 100%; }
     .book-card h2 { margin: 0; font-size: 1.2rem; }
     .book-card label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--ink-secondary); }
     .book-card input {
